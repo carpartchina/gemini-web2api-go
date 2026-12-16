@@ -110,6 +110,9 @@ type ModelConfig struct {
 	AnonMode int
 	// VideoAspect is the inner[55] aspect code for video: 16 = 16:9 (default), 17 = 9:16.
 	VideoAspect int
+	// ToolOption 是工具的选项编号，发在 inner[55]=[[ToolOption]]（编号取自 otAQ7b 的选项组，
+	// 2026-12-15 抓包）：生图工具 14 下 64=GIF（toolOptionGIF）。视频的画幅仍走 VideoAspect。
+	ToolOption int
 	// PinAccountID forces the request onto one cookie-pool account (no fallback to
 	// others). Required to continue a conversation, which lives in that account.
 	PinAccountID int64
@@ -198,6 +201,8 @@ var Models = map[string]ModelConfig{
 	// 取回，以 base64 data URL 塞进 content 返回。都要登录态，没 cookie 时不暴露。
 	"gemini-image": {HexID: hexFlash36, Mode: 1, Tool: toolImage, Desc: "Image generation (Nano Banana); returns a base64 data URL; needs a signed-in cookie"},
 	"gemini-music": {HexID: hexFlash36, Mode: 1, Tool: toolMusic, Desc: "Music generation (Lyria, ~30s); returns a base64 data URL; needs a signed-in cookie"},
+	// 动图：生图工具 + 选项 64，上游走视频那条异步链路，成品在 hNvQHb 里（见 fetchGIFArtifacts）。
+	"gemini-gif":   {HexID: hexFlash36, Mode: 1, Tool: toolImage, ToolOption: toolOptionGIF, Desc: "Animated GIF generation (async, ~30-60s, 640x360); returns a base64 data URL; needs a signed-in cookie (verified on a paid account)"},
 	"gemini-video": {HexID: hexFlash36, Mode: 1, Tool: toolVideo, Desc: "Video generation (Veo, async); returns a base64 data URL; needs a signed-in cookie (usually a paid account)"},
 	// 画布：生成 immersive 交互 HTML 文档，内联返回（不是二进制、不用下载）。要登录态。
 	"gemini-canvas": {HexID: hexFlash36, Mode: 1, Tool: toolCanvas, Desc: "Canvas: generates an interactive HTML document (returned inline as a ```html block); needs a signed-in cookie"},
@@ -296,8 +301,19 @@ func temporaryChatEligible() bool {
 // hNvQHb 会话历史里，而临时对话的会话 hNvQHb 只回一个空壳（2026-12-03 Ultra 号，#102：
 // 视频开临时对话 3/3 取回失败、hNvQHb 约 266 字节无下载链，只去掉 inner[45] 那次取回 MP4；
 // 音乐同样失败）。生图不受影响，链接在生成响应里。不留会话改由取回后的自动删会话兜底。
-func temporaryChatFor(tool int) bool {
-	return temporaryChatEligible() && tool != toolVideo && tool != toolMusic
+// 动图（gemini-gif）走的是视频那条链路，成品也只在 hNvQHb 里，一样排除。
+func temporaryChatFor(mc ModelConfig) bool {
+	return temporaryChatEligible() && mc.Tool != toolVideo && mc.Tool != toolMusic && mc.ToolOption != toolOptionGIF
+}
+
+// toolOptionGIF 是生图工具（14）的「GIF」格式选项（otAQ7b 选项组 247：65=图片、64=GIF）。
+const toolOptionGIF = 64
+
+// gifPrompt 在提示词前写明要 GIF。真正让上游出动图的是提示词，选项 64 只是照浏览器发：
+// 2026-12-15 付费号老协议实测，只发 64、提示词不提 GIF 2/2 出静态图；提示词写 GIF、不发 64 2/2 出动图；
+// 两者都有 6/6 出动图（其中一次带了输入图）。
+func gifPrompt(prompt string) string {
+	return "Create an animated GIF: " + prompt
 }
 
 // availableModels 返回当前配置下值得暴露的模型。
@@ -834,6 +850,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		})
 	}
 
+	if mc.ToolOption == toolOptionGIF {
+		prompt = gifPrompt(prompt)
+	}
 	inner := make([]interface{}, innerSlots)
 	if len(files) > 0 {
 		// 形状逐字取自浏览器抓包：
@@ -883,7 +902,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 	// 临时对话（#34）：inner[45]=1 让这条不进账号的会话列表、不入训练。只在有登录
 	// cookie 时发——匿名本就不落账号，发了也没意义且没验过。multi_turn 开着时
 	// temporaryChatEligible 直接为假（两者冲突，见那里）。视频、音乐不发，见 temporaryChatFor。
-	tempChat := temporaryChatFor(mc.Tool) && cookieStr != ""
+	tempChat := temporaryChatFor(mc) && cookieStr != ""
 	if tempChat {
 		inner[45] = 1
 	}
@@ -920,6 +939,8 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			aspect = 17
 		}
 		inner[55] = []interface{}{[]interface{}{aspect}}
+	} else if mc.ToolOption > 0 {
+		inner[55] = []interface{}{[]interface{}{mc.ToolOption}}
 	}
 
 	innerJSON, err := json.Marshal(inner)
@@ -1093,7 +1114,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		// says "empty" — but the job is already queued upstream. Retrying here generates
 		// one extra video per attempt (burning daily quota). Once a conversation id
 		// exists, treat it as accepted and let fetchMediaArtifacts poll hNvQHb.
-		if !hasContentFrame(string(raw)) && !videoAccepted(mc.Tool, string(raw)) {
+		if !hasContentFrame(string(raw)) && !videoAccepted(mc.Tool, string(raw)) && !gifAccepted(mc.Tool, string(raw)) {
 			if hasBardError(string(raw), 1061) {
 				lastErr = errAccountNoGemini
 				logf("账号 #%d 回 1061（Gemini 对这个号不可用），不重试", cookieID)
@@ -1146,7 +1167,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		// 媒体模型：生成的产物字节不在这条响应里，要用同一套 cookie / 出口再走一遍
 		// hNvQHb + 下载 host 取回。取不到就记 MediaErr，让上层报错而不是返回半成品。
 		// 生图被拒时没有图可取，跳过取回（否则白轮询 hNvQHb 十几秒），由 mediaReply 返回正文。
-		if (mc.Tool == toolImage && imageGenStarted(string(raw))) || mc.Tool == toolMusic || mc.Tool == toolVideo {
+		if (mc.Tool == toolImage && (imageGenStarted(string(raw)) || gifJobQueued(string(raw)))) || mc.Tool == toolMusic || mc.Tool == toolVideo {
 			mime := "image/png"
 			switch mc.Tool {
 			case toolMusic:
@@ -1159,9 +1180,14 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				cid = extractConversationID(string(raw))
 			}
 			result.ConvCID, result.ConvRID = cid, rid
-			arts, rcid, aerr := fetchMediaArtifacts(
-				mc.Tool, string(raw), cid, rid,
-				cookieStr, sapisid, xsrfToken, proxyURL, mime, authUser)
+			var arts []MediaArtifact
+			var rcid string
+			aerr := gifBlockedByTempChat(mc.Tool, tempChatHolds, string(raw))
+			if aerr == nil {
+				arts, rcid, aerr = fetchMediaArtifacts(
+					mc.Tool, string(raw), cid, rid,
+					cookieStr, sapisid, xsrfToken, proxyURL, mime, authUser)
+			}
 			result.ConvRCID = rcid
 			if aerr != nil {
 				logf("[media] 取回产物失败: %v", aerr)
@@ -1642,6 +1668,27 @@ func hasFailureReply(raw string) bool {
 // queued upstream (a conversation was created), even without a text content frame.
 func videoAccepted(tool int, raw string) bool {
 	return tool == toolVideo && extractConversationID(raw) != ""
+}
+
+// gifAccepted：生图请求被上游转成异步动图时（见 gifJobQueued），响应同样只有受理帧、没有正文。
+// 当成空响应重试会再排一个动图（2026-12-15 实测重试 3 次，账号里多出 3 条会话、各出一个 GIF），所以跟视频一样放行，
+// 由 fetchMediaArtifacts 去轮询成品。
+func gifAccepted(tool int, raw string) bool {
+	return tool == toolImage && gifJobQueued(raw) && extractConversationID(raw) != ""
+}
+
+var errGIFTempChat = errors.New("Gemini turned this image request into an animated GIF, which can't be fetched " +
+	"while temporary_chat is on (a temporary conversation's history comes back empty). " +
+	"Use the gemini-gif model, or turn off temporary_chat")
+
+// gifBlockedByTempChat：gemini-image 的提示词里要了 GIF，上游转成异步动图，而这次发了临时对话（inner[45]=1
+// 且没被 49=40 废掉）。动图成品只在 hNvQHb 里，临时对话的会话历史是空壳，轮询注定落空：2026-12-15 付费号实测
+// 等满 180 秒没取到（视频同理，#102）。直接报错，不让客户端空等 3 分钟。gemini-gif 本身不发临时对话，走不到这里。
+func gifBlockedByTempChat(tool int, tempChatHolds bool, raw string) error {
+	if tool == toolImage && tempChatHolds && gifJobQueued(raw) {
+		return errGIFTempChat
+	}
+	return nil
 }
 
 // hasContentFrame 判断响应里到底有没有内容帧。
