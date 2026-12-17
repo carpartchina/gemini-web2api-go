@@ -618,11 +618,17 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 	if mc.PinAccountID > 0 {
 		a := accountByID(mc.PinAccountID)
 		if a == nil || a.Status != "enabled" {
-			return &StreamResult{}, &pinnedAccountError{ID: mc.PinAccountID}
+			// 记上指定的号：账号是 0 的失败记录在面板上显示成「匿名」，会被当成走了匿名（#138）
+			res := &StreamResult{AccountID: mc.PinAccountID}
+			if a != nil {
+				res.AccountLabel = accountDisplayName(a)
+			}
+			return res, &pinnedAccountError{ID: mc.PinAccountID}
 		}
 		acct = a
-	} else if !anonFirstEligible(mc, len(pending) > 0) {
-		a, s, err := pickAccountForModel(mc, exclude)
+	} else if !anonFirstEligible(mc, len(pending) > 0) || tokensExceed(prompt, freeContextTokens) {
+		// 匿名优先也不走匿名：正文超过匿名的上限，只有付费号读得下
+		a, s, err := pickAccountForModel(mc, skipFreeAccountsFor(prompt, exclude))
 		if err != nil {
 			return &StreamResult{}, err
 		}
@@ -667,10 +673,16 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		skip = busy
 	}
 	if !slotOK {
+		// 号已经挑好了，只是拿不到出口（429 / proxy_unavailable）：记上这个号。账号是 0 的
+		// 失败记录在面板上显示成「匿名」，没开匿名优先的人会以为请求走了匿名（#138）。
+		if acct != nil {
+			cookieID, cookieLabel = acct.ID, accountDisplayName(acct)
+		}
 		return attrib(slotErr)
 	}
 	picked = p
-	defer releaseSlot(picked.ID) // picked.ID=0 表示直连 slot
+	// 严格绑定下取 XSRF 换号时会连出口一起换（见下面挑号循环），所以按退出时的 picked 释放。
+	defer func() { releaseSlot(picked.ID) }() // picked.ID=0 表示直连 slot
 
 	// picked.URL 为空 = 直连 slot。代理只有代理池一个入口，没有别的兜底出口了
 	// （原来那个「静态代理」字段已并进池子，见 seedProxiesFromConfig）。
@@ -681,7 +693,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 	// 最多试 maxCookieTries 个。不这么做的话，池子里 2 个号坏 1 个就会让大约一半
 	// 请求挂掉，而每次失败看起来都像上游的问题，用户只会觉得"成功率莫名很低"。
 	//
-	// 换号**不换出口**：出口已经按第一个号的绑定选定了，同一个请求里再换出口没道理。
+	// 默认换号**不换出口**：出口已经按第一个号的绑定选定了，同一个请求里再换出口没道理。
+	// 严格绑定例外：绑在别的出口上的号不能借用这个出口，它自己的出口有空位就连号带出口
+	// 一起换；否则三个号各绑一个出口时，第一个号的出口一断，整个请求一个号都换不了（#132）。
 	cookieStr, sapisid, xsrfToken := "", "", ""
 	authUser := 0 // 最终用上的那个号的账号序号（/u/N），匿名为 0
 	var lastCookieErr error
@@ -733,6 +747,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		// 救不回来：是 cookie 的错就记一次失败，让面板上看得出是哪个号该换了；
 		// 断网、出口被拦不记（见 xsrfErrBlamesCookie）。然后换下一个。
 		markXSRFFailure(acct.ID, err)
+		if pickedOK && xsrfErrBlamesExit(err) {
+			recordProxyResult(picked.ID, false, err.Error())
+		}
 		lastCookieErr = err
 		logf("[cookie] 账号 #%d 不可用，换下一个：%v", acct.ID, err)
 		if mc.PinAccountID > 0 {
@@ -746,11 +763,27 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		for id := range tried {
 			next[id] = true
 		}
-		acct, _ = pickCookieAccountExcept(next) // 取不到时返回 nil，循环自然结束
-		// 严格绑定：出口已经定了，绑在别的出口上的号不能借用这个出口。
-		for acct != nil && strictBoundElsewhere(acct, picked.ID) {
-			next[acct.ID] = true
-			acct, _ = pickCookieAccountExcept(next)
+		// 严格绑定：绑在别的出口上的号不能借用当前出口，要用就得拿到它自己出口的 slot，
+		// 拿不到（满了 / 冷却中）就跳过。这个判断放进挑号里，跳过的号不会被记成刚用过
+		// （见 pickCookieAccountWhere）。取不到时返回 nil，循环自然结束。
+		var moved Proxy
+		movedOK := false
+		acct, _ = pickCookieAccountWhere(next, func(a *CookieAccount) bool {
+			if !strictBoundElsewhere(a, picked.ID) {
+				return true
+			}
+			p2, ok, _ := acquireSlot(a.ProxyID)
+			if ok {
+				moved, movedOK = p2, true
+			}
+			return ok
+		})
+		if movedOK {
+			logf("[cookie] 严格绑定：换号 #%d，出口跟着换成 %s", acct.ID, moved.Name)
+			releaseSlot(picked.ID)
+			picked = moved
+			proxyURL = picked.URL
+			pickedOK = picked.ID > 0
 		}
 	}
 	if lastCookieErr != nil && cookieStr == "" {
@@ -761,6 +794,17 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			// 默认报错而不是降级：cookie 失效后上游不会拒绝，只是把你当匿名用户，
 			// 纯文本请求照样 200 —— 于是 3.1 Pro 被静默降级成 3.5 Flash-Lite、
 			// 思考链消失，客户端完全看不出来。宁可明确失败也不给假的成功。
+			//
+			// 最后一个号是栽在出口上（抓 /app 断网、被拦，见 xsrfErrBlamesExit）时别让人去查 cookie：
+			// #132 的提示叫人「到 Cookie 池检测」，实际是号绑的代理断了。
+			if xsrfErrBlamesExit(lastCookieErr) {
+				hint := "本机直连就连不上，检查网络或配置代理"
+				if pickedOK {
+					hint = fmt.Sprintf("到面板「代理池」用「测试」检查出口 %s，或在「Cookie 池」给号换绑出口", picked.Name)
+				}
+				return attrib(fmt.Errorf("cookie 池里 %d 个账号抓 /app 都失败（最后一个：%w）；像是出口的问题，不是 cookie：%s",
+					len(tried), lastCookieErr, hint))
+			}
 			return attrib(fmt.Errorf("cookie 池里 %d 个账号都不可用（最后一个：%w）；"+
 				"到面板「Cookie 池」用「检测」按钮逐个排查，或打开 fallback_anon 降级匿名",
 				len(tried), lastCookieErr))
@@ -781,13 +825,22 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 
 	// 附件上传与超长 prompt 转附件都要 cookie，且必须走跟正式请求同一个号、同一个出口，
 	// 所以排在这里；同时有多个附件或需要附带 message.txt 时并发上传并保持原有顺序。
-	budget := rtCfg().MaxPromptBytes
+	budget := inlinePromptBudget(rtCfg().MaxPromptBytes)
 	if len(pending) > 0 && cookieStr == "" {
 		return attrib(fmt.Errorf("attachment input needs a Google account cookie: " +
 			"anonymous uploads succeed but referencing them in a conversation is " +
 			"rejected upstream. Add a cookie in the admin panel (Cookie pool)"))
 	}
-	needCtxFile := budget > 0 && len(prompt) > budget && cookieStr != ""
+	// 档位决定长对话怎么发（见 routePrompt），后面补防挂槽也要用。超长的在上传任何东西之前就报错。
+	tier := 0
+	if cookieStr != "" {
+		tier = accountTier(cookieStr, sapisid, xsrfToken, proxyURL, authUser)
+		noteAccountTier(cookieID, tier)
+	}
+	needCtxFile, limitErr := routePrompt(prompt, rtCfg().MaxPromptBytes, cookieStr != "", tier)
+	if limitErr != nil {
+		return attrib(limitErr)
+	}
 
 	var (
 		pendingRefs []fileRef
@@ -844,12 +897,6 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		prompt = ctxPrompt
 		files = append(files, ctxFiles...)
 	}
-	if budget > 0 && len(prompt) > budget {
-		return attrib(&PromptTooLongError{
-			Bytes: len(prompt), Budget: budget, HasCookie: cookieStr != "",
-		})
-	}
-
 	if mc.ToolOption == toolOptionGIF {
 		prompt = gifPrompt(prompt)
 	}
@@ -919,10 +966,6 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 	inner[96] = 0
 	if tw != thinkingNormal {
 		inner[96] = 1
-	}
-	tier := 0
-	if cookieStr != "" {
-		tier = accountTier(cookieStr, sapisid, xsrfToken, proxyURL, authUser)
 	}
 	applyNoHangSlots(inner, mc.Mode, cookieStr != "", tier, tw)
 	// 媒体工具开关。填了服务端就换后端模型出图/出乐（响应里带产物引用，字节要另取）。
@@ -1118,6 +1161,12 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			if hasBardError(string(raw), 1061) {
 				lastErr = errAccountNoGemini
 				logf("账号 #%d 回 1061（Gemini 对这个号不可用），不重试", cookieID)
+				break
+			}
+			// 不是出口的问题，不记代理健康度
+			if upstreamRejectedTooLarge(string(raw), len(prompt)) {
+				logf("上游嫌请求太大直接拒了（正文 %d 字节），不重试", len(prompt))
+				lastErr = &PromptTooLongError{Bytes: len(prompt), HasCookie: cookieStr != "", Kind: limitUpstreamRejected}
 				break
 			}
 			lastErr = fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(raw))

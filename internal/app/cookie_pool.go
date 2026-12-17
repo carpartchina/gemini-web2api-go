@@ -527,6 +527,18 @@ func pickCookieAccount() (*CookieAccount, bool) {
 // 轮转会让大约一半请求撞上坏号 —— 表现就是"成功率莫名其妙很低"，而每次失败
 // 看起来都像是上游的问题。
 func pickCookieAccountExcept(skip map[int64]bool) (*CookieAccount, bool) {
+	return pickCookieAccountWhere(skip, nil)
+}
+
+// pickCookieAccountWhere 同 pickCookieAccountExcept，另加一道 accept（nil = 都收）：
+// 不收的号跳过，**也不记成刚用过**。
+//
+// 先判断再记：之前严格绑定下是先挑（挑中就把 last_used_at 记成现在）、再看它是不是绑在
+// 别的出口上，不收的号也被记成刚用过。一个请求里撞上坏出口的号和被跳过的号记成同一秒，
+// 同一秒按 id 排，下个请求又挑回撞坏出口的那个号——#132 里同一个号连撞 10 次就是这样。
+//
+// accept 在 pickMu 里跑，里面别做慢操作，也别再调挑号函数（会死锁）。
+func pickCookieAccountWhere(skip map[int64]bool, accept func(*CookieAccount) bool) (*CookieAccount, bool) {
 	pickMu.Lock()
 	defer pickMu.Unlock()
 	// 健康的排前面，同样健康的按最久未用轮转。
@@ -547,7 +559,7 @@ func pickCookieAccountExcept(skip map[int64]bool) (*CookieAccount, bool) {
 			&a.CreatedAt, &a.LastUsedAt, &a.LastOkAt, &a.LastError, &a.FailCount, &a.ProxyID, &a.AuthUser); err != nil {
 			continue
 		}
-		if skip[a.ID] {
+		if skip[a.ID] || (accept != nil && !accept(&a)) {
 			continue
 		}
 		_, _ = getDB().Exec(`UPDATE accounts SET last_used_at=? WHERE id=?`, time.Now().Unix(), a.ID)
@@ -949,6 +961,35 @@ func xsrfErrBlamesCookie(err error) bool {
 		return strings.HasPrefix(se.Location, "accounts.google.com")
 	}
 	return false
+}
+
+// xsrfErrBlamesExit 判断取 XSRF（抓 /app）失败要不要记到出口头上（recordProxyResult）。
+//
+// 算出口的：网络层错误（EOF、超时、代理连不上）、跳 /sorry（出口被 Google 拦）、429。
+// 不算的：cookie 的错（缺 SNlM0e、401/403）、跳登录页（缺 OSID 或 #144 那种上游抖动）、
+// 5xx（上游自己的错）、等别的请求那次抓取拿到的错（由去抓的请求记，见 sharedXSRFError）。
+//
+// 之前抓 /app 的失败一律不记：带 cookie 的请求第一步就是抓 /app，出口断了走不到
+// StreamGenerate（只有那里记），于是死出口永远不熔断，绑在它上面的号每个请求都撞一次（#132）。
+//
+// 怎么证伪：出口本身正常，却因为这里记的失败被熔断（比如某类 /app 网络错误其实是 Google
+// 那边的抖动，换出口也一样）——那这类错误就不该算出口的。
+func xsrfErrBlamesExit(err error) bool {
+	if err == nil {
+		return false
+	}
+	var shared *sharedXSRFError
+	if errors.As(err, &shared) {
+		return false
+	}
+	if errors.Is(err, errMissingXSRFToken) || errors.Is(err, errXSRFFlightAborted) {
+		return false
+	}
+	var se *appPageStatusError
+	if errors.As(err, &se) {
+		return se.Status == 429 || strings.HasPrefix(se.Location, "www.google.com/sorry")
+	}
+	return true
 }
 
 // accountSyncResult 是 accountSync 的结果：动作是 added / updated / unchanged。

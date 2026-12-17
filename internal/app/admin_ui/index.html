@@ -828,7 +828,7 @@ const pages = {
               <tbody></tbody>
             </table>
             <p class="lede" style="margin:14px 0 0;">
-              gemini-web2api-go · 单二进制 · SQLite · Chrome 146 指纹 · tiktoken cl100k_base 计费
+              gemini-web2api-go · 单二进制 · SQLite · Chrome 146 指纹 · tiktoken o200k_base 计费
             </p>
           </div>
         </div>
@@ -1068,7 +1068,7 @@ const RT_GROUPS = [
       { k: 'default_model', label: '默认模型', type: 'select',
         hint: '客户端没传 model 时用哪个' },
       { k: 'max_prompt_bytes', label: 'Prompt 字节上限', type: 'int', min: 0, max: 10000000,
-        hint: '超了直接返回 400 context_length_exceeded。上游的墙实测在约 13 万 UTF-8 字节，按字节算跟语言无关（同字节数下中英文表现一致，而 token 数差 1.9 倍）。不拦的话上游从尾部静默截断，被吃掉的正是刚问的那句。0=不限' },
+        hint: '只管付费号：正文超过它就转成 message.txt 附件发（附件能读约 100 万 token），0 或超过 70 万都按 70 万算（付费号单条正文过了约 77 万字节会被上游整段丢掉）。匿名和免费号不看这一项：附件跟正文共用约 11 万 token，转了没用，超过约 9 万 token 直接返回 400 context_length_exceeded' },
       { k: 'impersonate', label: 'TLS 指纹', type: 'text',
         hint: 'chrome_146 / chrome_144 / firefox_147 / safari_16_0 …' },
       { k: 'firefox_fingerprint', label: 'Firefox 指纹（实验）', type: 'bool',
@@ -1085,7 +1085,7 @@ const RT_GROUPS = [
     title: '会话与账号',
     fields: [
       { k: 'auto_delete_conversation', label: '自动删网页会话', type: 'bool',
-        hint: '出完结果自动删掉 gemini.google.com 上留下的这条会话，免得登录号里堆一堆。只登录态生效，异步 best-effort，删失败不影响响应' },
+        hint: '出完结果自动删掉 gemini.google.com 上留下的这条会话，免得登录号里堆一堆。开着服务端多轮续接时，等多轮会话不再续接（空闲 90 分钟、续接失败）再删。只登录态生效，异步 best-effort，删失败不影响响应' },
       { k: 'temporary_chat', label: '临时对话', type: 'bool',
         hint: '走网页端原生「临时对话」（inner[45]=1）：会话压根不进账号的会话列表、不用于训练，比「自动删网页会话」更干净，还省掉那次删除请求。只登录态有意义；开了「服务端多轮续接」时不生效（临时对话不留列表，多轮要靠服务端留会话）' },
       { k: 'multi_turn', label: '服务端多轮续接', type: 'bool',
@@ -2610,8 +2610,8 @@ const I18N_EN = {
     'Rolling 1-hour cap. A single egress was measured to get blocked at 80-180 requests, so the default takes the lower bound of 80. Running at a low rate can go much higher — 800 requests at 10/minute never got blocked.',
   '含首次；流式已吐字后不再重试': 'Includes the first attempt; no retry once streaming has begun emitting',
   '客户端没传 model 时用哪个': 'Which model to use when the client sends no model',
-  '超了直接返回 400 context_length_exceeded。上游的墙实测在约 13 万 UTF-8 字节，按字节算跟语言无关（同字节数下中英文表现一致，而 token 数差 1.9 倍）。不拦的话上游从尾部静默截断，被吃掉的正是刚问的那句。0=不限':
-    'Over the limit returns 400 context_length_exceeded directly. The upstream wall is measured at about 130,000 UTF-8 bytes; counted by bytes it is language-independent (Chinese and English behave identically at equal byte counts, though token counts differ by 1.9x). Without this cap the upstream silently truncates from the tail, and what gets eaten is exactly the message just asked. 0 = unlimited',
+  '只管付费号：正文超过它就转成 message.txt 附件发（附件能读约 100 万 token），0 或超过 70 万都按 70 万算（付费号单条正文过了约 77 万字节会被上游整段丢掉）。匿名和免费号不看这一项：附件跟正文共用约 11 万 token，转了没用，超过约 9 万 token 直接返回 400 context_length_exceeded':
+    'Paid accounts only: a message over this is sent as a message.txt attachment (about 1,000,000 tokens can be read from it). 0 or anything above 700,000 counts as 700,000 (on a paid account the upstream drops a single message over about 770,000 bytes whole). Anonymous and free accounts ignore it: attachments share the same budget of about 110,000 tokens with the message, so they do not help, and above about 90,000 tokens the request gets 400 context_length_exceeded',
   '上游前端版本号。请求大面积失败时先看这里是不是过期了': 'Upstream frontend version number. When requests fail en masse, check here first for staleness',
   '每 6 小时从 /app 页面抓一次最新版本号，抓到就用抓到的。抓不到或格式不对就继续用上面钉的值':
     'Fetches the latest version number from the /app page every 6 hours and uses it if found. If nothing is fetched or the format is wrong, keeps using the pinned value above',
@@ -2646,8 +2646,8 @@ const I18N_EN = {
   '启动时把文件内容导入 Cookie 池；之后从「Cookie 池」页面管理': 'Imports the file contents into the Cookie pool at startup; managed afterward from the "Cookie Pool" page',
   'compose 的 ADMIN_TOKEN': 'compose ADMIN_TOKEN',
   'compose 的 API_KEY': 'compose API_KEY',
-  'gemini-web2api-go · 单二进制 · SQLite · Chrome 146 指纹 · tiktoken cl100k_base 计费':
-    'gemini-web2api-go · single binary · SQLite · Chrome 146 fingerprint · tiktoken cl100k_base billing',
+  'gemini-web2api-go · 单二进制 · SQLite · Chrome 146 指纹 · tiktoken o200k_base 计费':
+    'gemini-web2api-go · single binary · SQLite · Chrome 146 fingerprint · tiktoken o200k_base billing',
   '取消': 'Cancel',
   '确定': 'OK',
   '提交': 'Submit',
@@ -2696,8 +2696,8 @@ const I18N_EN = {
   'Key 至少 20 字符': 'Key must be at least 20 characters',
   'Key 已更新': 'Key updated',
   '自动删网页会话': 'Auto-delete web chat',
-  '出完结果自动删掉 gemini.google.com 上留下的这条会话，免得登录号里堆一堆。只登录态生效，异步 best-effort，删失败不影响响应':
-    'Automatically deletes the conversation on gemini.google.com after completion to prevent account clutter. Logged-in only, asynchronous best-effort; deletion failure does not affect the response',
+  '出完结果自动删掉 gemini.google.com 上留下的这条会话，免得登录号里堆一堆。开着服务端多轮续接时，等多轮会话不再续接（空闲 90 分钟、续接失败）再删。只登录态生效，异步 best-effort，删失败不影响响应':
+    'Automatically deletes the conversation on gemini.google.com after completion to prevent account clutter. With server-side multi-turn on, a multi-turn conversation is deleted once it can no longer be continued (90 idle minutes, a failed continuation). Logged-in only, asynchronous best-effort; deletion failure does not affect the response',
   '临时对话': 'Temporary chat',
   '走网页端原生「临时对话」（inner[45]=1）：会话压根不进账号的会话列表、不用于训练，比「自动删网页会话」更干净，还省掉那次删除请求。只登录态有意义；开了「服务端多轮续接」时不生效（临时对话不留列表，多轮要靠服务端留会话）':
     'Uses web-native "Temporary Chat" (inner[45]=1): conversations never enter account history and are not used for training. Cleaner than auto-delete and eliminates the delete request. Effective only when logged in; inactive if "Server multi-turn resume" is enabled (temporary chat leaves no history, multi-turn requires server sessions)',
@@ -2875,6 +2875,10 @@ const I18N_PATTERNS = [
   [/^upstream error:\s*(.*)$/i, (m, p1) => 'Upstream error: ' + t(p1)],
   [/cookie\s*池里\s*(\d+)\s*个账号都不可用[（(]最后一个[：:](.*?)[）)]；到面板[「"']Cookie\s*池[」"']用[「"']检测[」"']按钮逐个排查，或打开\s*fallback_anon\s*降级匿名/g,
    (m, n, last) => `all ${n} account(s) in cookie pool unavailable (last: ${t(last)}); check accounts in "Cookie pool" with "Check" button, or enable fallback_anon to fall back to anonymous`],
+  [/cookie\s*池里\s*(\d+)\s*个账号抓\s*\/app\s*都失败[（(]最后一个[：:](.*?)[）)]；像是出口的问题，不是\s*cookie[：:]到面板「代理池」用「测试」检查出口\s*(.*?)，或在「Cookie\s*池」给号换绑出口/g,
+   (m, n, last, name) => `all ${n} account(s) failed to fetch /app (last: ${t(last)}); looks like an egress problem, not the cookies: test egress ${name} under "Proxy Pool", or bind the accounts to another egress under "Cookie Pool"`],
+  [/cookie\s*池里\s*(\d+)\s*个账号抓\s*\/app\s*都失败[（(]最后一个[：:](.*?)[）)]；像是出口的问题，不是\s*cookie[：:]本机直连就连不上，检查网络或配置代理/g,
+   (m, n, last) => `all ${n} account(s) failed to fetch /app (last: ${t(last)}); looks like an egress problem, not the cookies: the direct connection fails, check the network or configure proxies`],
   [/^上传附件\s*(.+)\s*失败[：:]\s*(.*)$/, (m, p1, p2) => `Failed to upload attachment ${p1}: ${t(p2)}`],
   [/^建匿名会话失败[：:]\s*(.*)$/, (m, p1) => `Failed to create anonymous session: ${t(p1)}`],
   [/^取 XSRF 失败[：:]\s*(.*)$/, (m, p1) => `Failed to obtain XSRF: ${t(p1)}`],
